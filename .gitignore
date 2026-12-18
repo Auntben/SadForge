@@ -1,5 +1,3 @@
 /build
 /dist
-/build/SadForge
-/build
-/build
+__pycache__/

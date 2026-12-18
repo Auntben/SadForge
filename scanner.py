@@ -1,43 +1,54 @@
 """
 Scans a root folder for Toon Boom Harmony scenes (.xstage files).
 
-Groups .xstage files by their parent folder.  Each folder is one scene entry;
-the scene name is the folder name, and the dropdown lists every .xstage file
-found in that folder, sorted newest-first by modification time.
+Each folder holding .xstage files is one scene; its versions are sorted
+newest-first by modification time, then by name.
 """
 
-from pathlib import Path
+import os
+from typing import Callable
+
+# Harmony's own folders inside a scene; skipped because they can be huge.
+_SCENE_INTERNALS = {'elements', 'frames', 'audio', 'palette-library',
+                    'environments', 'jobs', '_renders'}
 
 
-def scan_scenes(root_folder: str) -> list[dict]:
+def scan_scenes(root_folder: str,
+                cancelled: Callable[[], bool] = lambda: False) -> list[dict]:
     """
     Return a list of scene dicts, alphabetically sorted by folder name.
 
     Each dict:
-        name      – parent folder name
-        versions  – list of version dicts, newest first
-            label – .xstage filename (e.g. 'SceneName_v002.xstage')
-            path  – absolute path to the .xstage file
-            mtime – file modification timestamp (float)
+        name      - scene folder name
+        folder    - absolute path to the scene folder
+        subfolder - where it sits below the root ('' if directly inside)
+        versions  - list of dicts, newest first: label, path, mtime
     """
-    root = Path(root_folder)
-    if not root.is_dir():
-        return []
-
-    groups: dict[Path, list] = {}
-
-    for xstage in root.rglob('*.xstage'):
-        parent = xstage.parent
-        mtime = xstage.stat().st_mtime
-        groups.setdefault(parent, []).append({
-            'label': xstage.name,
-            'path':  str(xstage),
-            'mtime': mtime,
-        })
-
+    root_folder = os.path.abspath(root_folder)
     scenes = []
-    for folder_path, versions in sorted(groups.items(), key=lambda x: x[0].name.lower()):
-        versions.sort(key=lambda v: v['mtime'], reverse=True)
-        scenes.append({'name': folder_path.name, 'versions': versions})
-
+    for folder, dirs, files in os.walk(root_folder):
+        if cancelled():
+            return []
+        versions = []
+        for name in files:
+            if not name.lower().endswith('.xstage'):
+                continue
+            path = os.path.join(folder, name)
+            try:
+                mtime = os.stat(path).st_mtime
+            except OSError:
+                continue      # removed or unreadable since it was listed
+            versions.append({'label': name, 'path': path, 'mtime': mtime})
+        if not versions:
+            continue
+        dirs[:] = [d for d in dirs if d.lower() not in _SCENE_INTERNALS]
+        versions.sort(key=lambda v: (v['mtime'], v['label'].lower()), reverse=True)
+        sub = os.path.relpath(os.path.dirname(folder), root_folder)
+        scenes.append({
+            'name': os.path.basename(folder),
+            'folder': folder,
+            'subfolder': '' if sub in ('.', '..') else sub,
+            'versions': versions,
+        })
+    scenes.sort(key=lambda s: (s['name'].lower(), s['folder'].lower()))
     return scenes

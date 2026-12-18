@@ -57,20 +57,44 @@ def find_installations() -> list[dict]:
     return found
 
 
+def is_harmless(line: str) -> bool:
+    """
+    True for the clFFT notice Harmony sometimes prints while closing. Its GPU
+    maths library complains that it wasn't shut down by hand; Windows frees
+    that memory when Harmony exits, so the render is not affected.
+    """
+    return 'clfft' in line.lower()
+
+
 def build_command(
     exe: str,
     xstage: str,
-    start: int | None = None,
-    end: int | None = None,
+    frame_range: tuple[int, int] | None = None,
+    resolution: tuple[int, int, str] | None = None,
+    camera: str = '',
+    threads: int = 0,
+    pre_script: str = '',
+    post_script: str = '',
 ) -> list[str]:
     """
     Return the Harmony batch render command as a list of arguments.
 
     -batch is Harmony's headless/bulk rendering flag.
-    -frames <start> <end> restricts rendering to a frame range.
+    -frames is labelled "database mode" in Harmony's help, but it was checked
+    against standalone scenes in Harmony 27 and works there too.
     """
     cmd = [exe, '-batch']
-    if start is not None and end is not None:
-        cmd += ['-frames', str(start), str(end)]
+    if frame_range:
+        cmd += ['-frames', str(frame_range[0]), str(frame_range[1])]
+    if resolution:
+        cmd += ['-res', *(str(v) for v in resolution)]
+    if camera:
+        cmd += ['-camera', camera]
+    if threads:
+        cmd += ['-renderThread', str(threads)]
+    if pre_script:
+        cmd += ['-preRenderScript', pre_script]
+    if post_script:
+        cmd += ['-postRenderScript', post_script]
     cmd.append(xstage)
     return cmd

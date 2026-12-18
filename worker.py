@@ -1,135 +1,266 @@
 """
-Background render worker.
-
-RenderWorker is a QObject designed to be moved to a QThread.
-It processes a queue of render jobs sequentially, driving
-subprocess.Popen and emitting Qt signals for UI updates.
+Background threads: scanning for scenes, rendering the queue, and moving
+finished files. Signals are delivered on the UI thread.
 """
 
+import os
 import re
 import subprocess
 import threading
+import time
+from dataclasses import dataclass, field
 
-from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtCore import QThread, pyqtSignal
 
-from harmony import build_command
+import mover
+import xstage
+from harmony import build_command, is_harmless
+from scanner import scan_scenes
 
-# Try to match frame progress lines from Harmony's stdout.
-# Harmony's exact output format varies by version; we try several patterns.
-_FRAME_PATTERNS = [
-    re.compile(r'(?:frame|frm)[s:\s]+(\d+)\s*(?:of|/)\s*(\d+)', re.I),
-    re.compile(r'rendering\s+(\d+)\s*(?:of|/)\s*(\d+)', re.I),
-    re.compile(r'\[(\d+)/(\d+)\]'),
-    re.compile(r'(\d+)\s*(?:of|/)\s*(\d+)\s+frame', re.I),
-]
+# What Harmony 27 prints in batch mode.
+_FRAME = re.compile(r'^Rendered frame (\d+)')
+_WROTE = re.compile(r'^Write (.+)$')
 
 # Windows flag: suppress the console window for child processes.
 _CREATE_NO_WINDOW = 0x08000000
 
+DONE, FAILED, STOPPED = 'success', 'failed', 'stopped'
 
-class RenderWorker(QObject):
-    """Sequentially renders a list of jobs and emits progress signals."""
 
-    # Emitted when a job begins (table row index).
-    scene_started = pyqtSignal(int)
+@dataclass
+class RenderJob:
+    id: int
+    name: str
+    xstage: str
+    frame_range: tuple[int, int] | None = None
 
-    # Emitted when a frame count is parsed: (row, current_frame, total_frames).
-    frame_progress = pyqtSignal(int, int, int)
 
-    # Emitted when a job finishes: (row, success).
-    scene_done = pyqtSignal(int, bool)
+@dataclass
+class RenderOptions:
+    scale: int = 100          # percent of the scene's own resolution
+    camera: str = ''
+    threads: int = 0          # 0 = let Harmony decide
+    pre_script: str = ''
+    post_script: str = ''
 
-    # Emitted for every meaningful line of subprocess output.
-    log_line = pyqtSignal(str)
 
-    # Emitted once the entire queue has been processed (or stopped).
-    finished = pyqtSignal()
+@dataclass
+class RenderResult:
+    status: str
+    seconds: float
+    log_path: str
+    outputs: list[tuple[str, bool]] = field(default_factory=list)  # (path, is_movie)
 
-    def __init__(self, queue: list[dict], exe: str, parent=None):
-        """
-        queue – list of job dicts:
-            row          – QTableWidget row index
-            xstage       – absolute path to the .xstage file
-            frame_range  – None for full scene, or (start, end) tuple
-        exe   – path to the Harmony executable
-        """
+
+@dataclass
+class MoveJob:
+    id: int
+    name: str
+    folder: str
+    outputs: list[tuple[str, bool]]
+    renders_moved: bool = False
+
+
+class ScanWorker(QThread):
+    # (list of scene dicts, {xstage path: SceneInfo or None})
+    scanned = pyqtSignal(object, object)
+
+    def __init__(self, folder: str, parent=None):
         super().__init__(parent)
-        self._queue = queue
-        self._exe = exe
-        self._proc: subprocess.Popen | None = None
-        self._stop_event = threading.Event()
-
-    # ------------------------------------------------------------------ public
-
-    def stop(self):
-        """Request cancellation; kills the active subprocess immediately."""
-        self._stop_event.set()
-        self._kill_proc()
-
-    # ------------------------------------------------------------------ slot
+        self._folder = folder
 
     def run(self):
-        """Entry point — connect QThread.started to this slot."""
-        for job in self._queue:
-            if self._stop_event.is_set():
+        scenes = scan_scenes(self._folder, self.isInterruptionRequested)
+        infos = {}
+        for scene in scenes:
+            if self.isInterruptionRequested():
+                return
+            path = scene['versions'][0]['path']
+            infos[path] = xstage.read_info(path)
+        if not self.isInterruptionRequested():
+            self.scanned.emit(scenes, infos)
+
+
+class RenderWorker(QThread):
+    """Renders jobs one at a time."""
+
+    job_started = pyqtSignal(int)
+    frame_done = pyqtSignal(int, int)        # (job id, frames finished)
+    job_done = pyqtSignal(int, object)       # (job id, RenderResult)
+    log_line = pyqtSignal(str)
+
+    def __init__(self, jobs: list[RenderJob], exe: str, options: RenderOptions,
+                 log_dir: str, parent=None):
+        super().__init__(parent)
+        self._jobs = jobs
+        self._exe = exe
+        self._options = options
+        self._log_dir = log_dir
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+
+    @property
+    def stopped(self) -> bool:
+        return self._stop.is_set()
+
+    def stop(self):
+        """Cancel the queue and kill the running render. Safe from any thread."""
+        self._stop.set()
+        self._kill()
+
+    def run(self):
+        for job in self._jobs:
+            if self.stopped:
                 break
-            self._run_job(job)
-        self.finished.emit()
+            self.job_started.emit(job.id)
+            self.job_done.emit(job.id, self._render(job))
 
     # ------------------------------------------------------------------ private
 
-    def _run_job(self, job: dict):
-        row = job['row']
-        fr = job['frame_range']
-        cmd = build_command(
-            self._exe,
-            job['xstage'],
-            fr[0] if fr else None,
-            fr[1] if fr else None,
-        )
+    def _command(self, job: RenderJob, info) -> list[str]:
+        opt = self._options
+        resolution = None
+        if opt.scale != 100:
+            if info and info.width and info.fov:
+                # Even numbers: most video formats reject odd sizes.
+                w, h = (max(2, round(v * opt.scale / 200) * 2)
+                        for v in (info.width, info.height))
+                resolution = (w, h, info.fov)
+            else:
+                self.log_line.emit('Warning: scene resolution unknown, rendering full size')
+        if opt.camera and info and opt.camera not in info.cameras:
+            self.log_line.emit(f'Warning: no camera named "{opt.camera}" in this scene; '
+                               'Harmony will use its default camera')
+        return build_command(self._exe, job.xstage, job.frame_range, resolution,
+                             opt.camera, opt.threads, opt.pre_script, opt.post_script)
 
-        self.scene_started.emit(row)
-        self.log_line.emit('> ' + ' '.join(
-            f'"{c}"' if ' ' in c else c for c in cmd
-        ))
-
-        success = False
+    def _render(self, job: RenderJob) -> RenderResult:
+        began = time.monotonic()
+        safe = re.sub(r'[^\w.-]+', '_', job.name)
+        log_path = os.path.join(
+            self._log_dir, f'{time.strftime("%Y-%m-%d_%H%M%S")}_{job.id}_{safe}.log')
+        status, outputs = FAILED, []
         try:
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=0,
-                creationflags=_CREATE_NO_WINDOW,
-            )
-            # Read line-by-line; avoids the deadlock that communicate() can cause.
-            while True:
-                if self._stop_event.is_set():
-                    self._kill_proc()
-                    break
-                line = self._proc.stdout.readline()
-                if not line:
-                    break
-                line = line.rstrip()
-                if line:
-                    self.log_line.emit(line)
-                for pat in _FRAME_PATTERNS:
-                    m = pat.search(line)
-                    if m:
-                        self.frame_progress.emit(row, int(m.group(1)), int(m.group(2)))
-                        break
-
-            self._proc.wait()
-            success = (self._proc.returncode == 0) and not self._stop_event.is_set()
+            os.makedirs(self._log_dir, exist_ok=True)
+            with open(log_path, 'w', encoding='utf-8') as log:
+                status, outputs = self._run_harmony(job, log)
         except Exception as exc:
-            self.log_line.emit(f'[ERROR] {exc}')
+            # One bad scene must never end the rest of an overnight queue.
+            self.log_line.emit(f'Error: {exc}')
         finally:
-            self._proc = None
+            self._kill()
+            if self._proc:
+                self._proc.stdout.close()
+                self._proc = None
+        if self.stopped and status != DONE:
+            status = STOPPED
+        return RenderResult(status, time.monotonic() - began, log_path, outputs)
 
-        self.scene_done.emit(row, success)
+    def _run_harmony(self, job: RenderJob, log) -> tuple[str, list]:
+        info = xstage.read_info(job.xstage)
+        before = xstage.snapshot(info, job.xstage)
+        cmd = self._command(job, info)
+        shown = '> ' + subprocess.list2cmdline(cmd)
+        log.write(shown + '\n')
+        self.log_line.emit(shown)
 
-    def _kill_proc(self):
-        if self._proc and self._proc.poll() is None:
-            # kill() calls TerminateProcess on Windows, which is reliable.
-            self._proc.kill()
+        with self._lock:
+            if self.stopped:
+                return STOPPED, []
+            self._proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding='utf-8',
+                errors='replace', creationflags=_CREATE_NO_WINDOW)
+
+        frames, written = set(), []
+        for line in self._proc.stdout:
+            line = line.rstrip()
+            if not line:
+                continue
+            log.write(line + '\n')
+            log.flush()
+            if not is_harmless(line):
+                self.log_line.emit(line)
+            if m := _FRAME.match(line):
+                frames.add(int(m.group(1)))
+                self.frame_done.emit(job.id, len(frames))
+            elif m := _WROTE.match(line):
+                written.append(os.path.normpath(m.group(1)))
+
+        code = self._proc.wait()
+        log.write(f'[exit code {code}]\n')
+        if code != 0:
+            if not self.stopped:
+                self.log_line.emit(f'Error: Harmony exited with code {code}')
+            return FAILED, []
+
+        # Harmony names the images it writes, but not the movies, so also look
+        # for files at the Write nodes' locations that are new or changed.
+        found = {p: f[0] for p, f in xstage.snapshot(info, job.xstage).items()
+                 if before.get(p) != f}
+        for path in written:
+            if path not in found and os.path.isfile(path):
+                found[path] = False
+        return DONE, sorted(found.items())
+
+    def _kill(self):
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None:
+                return
+            # /T also ends MediaServer.exe, which Harmony starts and would
+            # otherwise leave running.
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                           capture_output=True, creationflags=_CREATE_NO_WINDOW)
+            if proc.poll() is None:
+                proc.kill()
+
+
+class MoveWorker(QThread):
+    """Moves renders and/or scene folders for scenes that rendered."""
+
+    # (job id, [(from, to), ...], error message or '')
+    moved = pyqtSignal(int, object, str)
+    progress = pyqtSignal(str)
+
+    def __init__(self, jobs: list[MoveJob], render_dest: str, scene_dest: str,
+                 all_folders: list[str], root: str, parent=None):
+        """
+        Empty destinations are skipped. all_folders: every scene in the queue.
+        root: the scenes folder the queue was loaded from.
+        """
+        super().__init__(parent)
+        self._jobs = jobs
+        self._render_dest = render_dest
+        self._scene_dest = scene_dest
+        self._all = all_folders
+        self._root = root
+
+    def run(self):
+        for job in self._jobs:
+            self.progress.emit(job.name)
+            moves, error = [], ''
+            try:
+                plan, scene_plan = [], []
+                if not job.outputs and not job.renders_moved:
+                    raise mover.MoveError("couldn't find the rendered files")
+                if self._render_dest and not job.renders_moved:
+                    plan = mover.plan_renders(job.folder, job.outputs, self._render_dest)
+                if self._scene_dest:
+                    if any(f != job.folder and mover.is_inside(f, job.folder) for f in self._all):
+                        raise mover.MoveError('another scene in the queue is inside this folder')
+                    scene_plan = [(job.folder, os.path.join(
+                        self._scene_dest, os.path.basename(job.folder)))]
+                dests = [d for d in (self._render_dest if plan else '', self._scene_dest) if d]
+                # Check everything first so a scene isn't left half-moved.
+                mover.check(plan + scene_plan, job.folder, dests)
+                mover.move_all(plan + scene_plan)
+                moves = plan + scene_plan
+                if scene_plan:
+                    mover.remove_empty_wrappers(job.folder, self._root)
+            except mover.MoveError as exc:
+                error = str(exc)
+            except Exception as exc:
+                error = f'unexpected problem: {exc}'
+            self.moved.emit(job.id, moves, error)
